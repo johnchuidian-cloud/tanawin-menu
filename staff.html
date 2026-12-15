@@ -68,6 +68,10 @@
            at it. Both aggregates gate again server-side; this only decides
            what to draw. -->
       <button class="tab-btn hidden" data-tab="archive" id="archiveTab">Archive</button>
+      <!-- Every active staff member: what sold and how often. The money in it
+           (gross, discounts, net, revenue per dish) is the owner's, nulled
+           server-side for everyone else by sales_report() (db/035). -->
+      <button class="tab-btn hidden" data-tab="sales" id="salesTab">Sales</button>
     </nav>
 
     <!-- Orders -->
@@ -220,6 +224,18 @@
     <!-- Menu management -->
     <main id="tab-menu" class="tab-panel hidden">
       <button class="btn-primary" id="addItemBtn">+ Add menu item</button>
+      <button class="btn-secondary kitchen-btn" type="button" id="fromKitchenBtn">🍳 Add from Kitchen</button>
+      <!-- Reads a recipe file exported from the Kitchen app (Recipes → Export)
+           on this phone. Only names, categories, sizes and SRPs are read;
+           the costs in the file are never sent anywhere. -->
+      <div class="settings-card hidden" id="kitchenPanel">
+        <p class="kitchen-how">In the <strong>Kitchen</strong> app, open <strong>Recipes</strong> and tap
+          <strong>⬇️ Export</strong>. Then choose that file here. Dishes that aren't on the menu yet
+          are listed below — tap <strong>Add</strong> to make one. It starts hidden from guests, so
+          you can add a photo and description first.</p>
+        <input type="file" id="kitchenFile" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel">
+        <div id="kitchenResult"></div>
+      </div>
       <div id="menuList"></div>
     </main>
 
@@ -290,6 +306,32 @@
         <div id="archiveReqList"></div>
         <button class="btn-secondary archive-more hidden" type="button" id="archiveReqMore">Load more</button>
       </div>
+    </main>
+
+    <!-- Sales: what sold over a date range, most popular first. -->
+    <main id="tab-sales" class="tab-panel hidden">
+      <div class="cat-row sales-ranges" id="salesRanges">
+        <button class="cat-pill small" type="button" data-range="today">Today</button>
+        <button class="cat-pill small" type="button" data-range="week">This week</button>
+        <button class="cat-pill small active" type="button" data-range="month">This month</button>
+        <button class="cat-pill small" type="button" data-range="lastmonth">Last month</button>
+        <button class="cat-pill small" type="button" data-range="custom">Pick dates</button>
+      </div>
+      <div class="sales-custom hidden" id="salesCustom">
+        <label>From <input type="date" id="salesFrom"></label>
+        <label>To <input type="date" id="salesTo"></label>
+        <button class="btn-secondary" type="button" id="salesGo">Show</button>
+      </div>
+      <h2 class="archive-title" id="salesTitle"></h2>
+      <div class="archive-stats" id="salesTotals"></div>
+      <div class="cat-row sales-sort hidden" id="salesSort">
+        <button class="cat-pill small active" type="button" data-sort="qty">Most sold</button>
+        <button class="cat-pill small" type="button" data-sort="revenue">Most revenue</button>
+      </div>
+      <p class="archive-showing" id="salesStatus"></p>
+      <div id="salesList"></div>
+      <div id="salesUnsold"></div>
+      <p class="sales-note" id="salesNote"></p>
     </main>
 
     <!-- Settings -->

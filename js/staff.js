@@ -81,6 +81,8 @@ async function showApp(user) {
   // the switch — orders_months() would hand them an empty list anyway, which
   // reads as "no orders" rather than "not for you".
   $('archiveTab').classList.remove('hidden');
+  // Sales: counts for everyone; the money arrives only for the owner (db/035).
+  $('salesTab').classList.remove('hidden');
   $('archiveKindRow').classList.toggle('hidden', !isAdmin);
   archiveKind = isAdmin ? 'orders' : 'requests';
   const hubLink = $('hubLink');
@@ -174,8 +176,9 @@ $('logoutBtn').onclick = async () => {
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
-    ['orders', 'menu', 'rooms', 'staff', 'settings', 'archive'].forEach(t =>
+    ['orders', 'menu', 'rooms', 'staff', 'settings', 'archive', 'sales'].forEach(t =>
       $(`tab-${t}`).classList.toggle('hidden', t !== btn.dataset.tab));
+    if (btn.dataset.tab === 'sales') loadSales();
     if (btn.dataset.tab === 'archive') loadArchive();
     else releaseArchiveOrders();   // don't leave a browsed month in the live feed
   };
@@ -1464,6 +1467,7 @@ function renderMenuList() {
     wrap.appendChild(label);
     items.forEach((m, idx) => wrap.appendChild(menuRow(m, items, idx)));
   });
+  if (kitchen.recipes) renderKitchenList();   // an added dish leaves the list
 }
 
 function menuRow(m, catItems, idx) {
@@ -1515,8 +1519,11 @@ async function swapOrder(a, b) {
 
 $('addItemBtn').onclick = () => openItemSheet(null);
 
-function openItemSheet(m) {
+// `prefill` (Add from Kitchen) fills a NEW item's fields; it is saved through
+// the same insert as "+ Add menu item", hidden from guests until switched on.
+function openItemSheet(m, prefill = null) {
   state.editingId = m ? m.id : null;
+  state.fromKitchen = !m && !!prefill;
   state.pendingPhoto = null;
   state.photoRemoved = false;
   $('itemSheetTitle').textContent = m ? 'Edit item' : 'New item';
@@ -1527,6 +1534,19 @@ function openItemSheet(m) {
   $('itemOptions').value = normalizeOptions(m)
     .map(o => o.price != null ? `${o.label} = ${o.price}` : o.label).join(', ');
   $('itemAvailable').checked = m ? m.is_available : true;
+  if (prefill) {
+    $('itemSheetTitle').textContent = 'New item from Kitchen';
+    $('itemName').value = prefill.name;
+    $('itemPrice').value = prefill.price ?? '';
+    $('itemOptions').value = (prefill.options || [])
+      .map(o => `${o.label} = ${o.price}`).join(', ');
+    $('itemAvailable').checked = false;
+    // Kitchen's category may not exist on the menu; then the select sits on
+    // "+ New category…", which Save refuses, so nothing lands in the wrong one.
+    const cat = state.categories.find(c => nameKey(c) === nameKey(prefill.category));
+    renderCategorySelect(cat || '__new__');
+    if (!cat) toast(`Kitchen files this under "${prefill.category}" — pick a menu category.`);
+  }
   $('itemDeleteBtn').classList.toggle('hidden', !m);
   $('itemPhotoInput').value = '';
   renderPhotoBox(m ? m.image_url : null);
@@ -1574,6 +1594,12 @@ $('itemForm').onsubmit = async e => {
         return m2 ? { label: m2[1].trim(), price: Number(m2[2]) } : { label: s, price: null };
       });
     if ($('itemCategory').value === '__new__') { toast('Pick a category first.'); btn.disabled = false; return; }
+    // Add from Kitchen never touches an item that's already on the menu.
+    if (state.fromKitchen && state.menu.some(x => nameKey(x.name) === nameKey($('itemName').value))) {
+      toast(`"${$('itemName').value.trim()}" is already on the menu — edit that one instead.`);
+      btn.disabled = false;
+      return;
+    }
     const fields = {
       name: $('itemName').value.trim(),
       category: $('itemCategory').value,
@@ -2792,6 +2818,365 @@ function chime() {
     osc.start(now + dt);
     osc.stop(now + dt + 0.55);
   });
+}
+
+// ── Add from Kitchen ────────────────────────────────────────────────
+// Reads the recipe file the Kitchen app exports (Recipes → ⬇️ Export) on this
+// phone and lists dishes that aren't on the menu yet. Deliberately a file and
+// not a live link: Kitchen's database key would have to sit in this repo,
+// whose GitHub mirror is public, and that database has no row-level security.
+// Only Recipe / Category / Size / SRP are read — the cost columns in the file
+// are never read, kept or sent. Nothing is saved until someone taps Add and
+// then Save in the item sheet, and an item already on the menu is never
+// changed (see the guard in the item form).
+
+const kitchen = { recipes: null, file: '' };
+const KITCHEN_MAX_BYTES = 2 * 1024 * 1024;
+const KITCHEN_HEADERS = {
+  recipe: ['recipe', 'recipe name', 'recipes', 'dish', 'dish name'],
+  category: ['category'],
+  size: ['size', 'sizes', 'serving', 'servings', 'portion'],
+  srp: ['srp', 'price', 'menu price', 'selling price'],
+};
+const SINGLE_SIZE = 'each';
+
+// Capitals and spacing don't make a different dish.
+function nameKey(v) {
+  return cellText(v).toLowerCase();
+}
+function cellText(v) {
+  if (v == null) return '';
+  return String(v).normalize('NFKC')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function cellMoney(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 && v <= 1e6 ? v : NaN;
+  const t = cellText(v).replace(/₱|php|,|\s/gi, '');
+  if (!t) return null;
+  const n = /^\d*\.?\d+$/.test(t) ? Number(t) : NaN;
+  return n >= 0 && n <= 1e6 ? n : NaN;
+}
+
+$('fromKitchenBtn').onclick = () => $('kitchenPanel').classList.toggle('hidden');
+
+$('kitchenFile').onchange = async () => {
+  const f = $('kitchenFile').files[0];
+  if (!f) return;
+  const out = $('kitchenResult');
+  if (f.size > KITCHEN_MAX_BYTES) {
+    kitchen.recipes = null;
+    out.innerHTML = '<p class="kitchen-error">That file is over 2 MB. Choose the file exported from Kitchen.</p>';
+    return;
+  }
+  out.innerHTML = '<p class="kitchen-how">Reading…</p>';
+  try {
+    await loadXlsx();
+    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array', cellFormula: false, cellHTML: false });
+    kitchen.recipes = readKitchenRecipes(wb);
+    kitchen.file = f.name;
+    if (!kitchen.recipes) {
+      out.innerHTML = '<p class="kitchen-error">No "Recipe" column found. Use the file from Kitchen → Recipes → ⬇️ Export.</p>';
+      return;
+    }
+    renderKitchenList();
+  } catch (err) {
+    console.error(err);
+    kitchen.recipes = null;
+    out.innerHTML = '<p class="kitchen-error">That file could not be read. Use the .xlsx file from Kitchen → Recipes → ⬇️ Export.</p>';
+  }
+};
+
+// Workbook → [{ name, category, sizes: [{ label, price }] }], or null when no
+// sheet has a Recipe column. Same rules as Kitchen's import: a blank Recipe /
+// Category / Size cell continues the row above; blank Size = one size.
+function readKitchenRecipes(wb) {
+  const named = wb.SheetNames.find(n => n.trim().toLowerCase() === 'recipes');
+  for (const sheetName of named ? [named] : wb.SheetNames) {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, raw: true, defval: null });
+    let at = -1;
+    const col = {};
+    for (let r = 0; r < Math.min(rows.length, 15) && at < 0; r++) {
+      (rows[r] || []).forEach((cell, c) => {
+        const k = cellText(cell).toLowerCase().replace(/\(.*?\)/g, '').replace(/[:₱*]/g, '').trim();
+        for (const [field, names] of Object.entries(KITCHEN_HEADERS)) {
+          if (col[field] == null && names.includes(k)) col[field] = c;
+        }
+      });
+      if (col.recipe != null) at = r;
+      else Object.keys(col).forEach(k => delete col[k]);
+    }
+    if (at < 0) continue;
+
+    const byKey = new Map();
+    let cur = null;
+    let size = null;
+    const get = (row, f) => (col[f] == null ? null : row[col[f]]);
+    for (const row of rows.slice(at + 1, at + 1 + 5000)) {
+      if (!row || row.every(c => cellText(c) === '')) continue;
+      const name = cellText(get(row, 'recipe')).slice(0, 80);
+      if (name) {
+        const k = nameKey(name);
+        if (!byKey.has(k)) byKey.set(k, { name, category: '', sizes: new Map(), badPrice: false });
+        if (cur !== byKey.get(k)) size = null;
+        cur = byKey.get(k);
+      }
+      if (!cur) continue;
+      const cat = cellText(get(row, 'category')).slice(0, 40);
+      if (cat && !cur.category) cur.category = cat;
+      const sz = cellText(get(row, 'size')).slice(0, 30);
+      if (sz) size = sz;
+      else if (size == null) size = SINGLE_SIZE;
+      const sk = nameKey(size);
+      if (!cur.sizes.has(sk)) cur.sizes.set(sk, { label: size, price: null });
+      const price = cellMoney(get(row, 'srp'));
+      if (Number.isNaN(price)) cur.badPrice = true;
+      else if (price != null && cur.sizes.get(sk).price == null) cur.sizes.get(sk).price = price;
+    }
+    return [...byKey.values()].map(r => ({ ...r, sizes: [...r.sizes.values()] }));
+  }
+  return null;
+}
+
+// The item the sheet should start from: one size → plain price; several →
+// priced options ("for 2 = 469, for 6 = 999") with the lowest as the price.
+function kitchenPrefill(r) {
+  const priced = r.sizes.filter(s => s.price != null);
+  const options = priced.length > 1 ? priced.map(s => ({ label: s.label, price: s.price })) : [];
+  return {
+    name: r.name,
+    category: r.category,
+    price: priced.length ? Math.min(...priced.map(s => s.price)) : null,
+    options,
+  };
+}
+
+function renderKitchenList() {
+  const out = $('kitchenResult');
+  out.innerHTML = '';
+  if (!kitchen.recipes) return;
+  const onMenu = new Set(state.menu.map(m => nameKey(m.name)));
+  const fresh = kitchen.recipes.filter(r => !onMenu.has(nameKey(r.name)));
+  const ready = fresh.filter(r => r.sizes.some(s => s.price != null));
+  const noPrice = fresh.filter(r => !r.sizes.some(s => s.price != null));
+  const already = kitchen.recipes.length - fresh.length;
+
+  const head = document.createElement('p');
+  head.className = 'kitchen-how';
+  head.textContent = `From ${kitchen.file}: ${ready.length} not on the menu yet · ${already} already on the menu` +
+    (noPrice.length ? ` · ${noPrice.length} with no SRP` : '');
+  out.appendChild(head);
+
+  ready.forEach(r => {
+    const row = document.createElement('div');
+    row.className = 'kitchen-row';
+    const info = document.createElement('div');
+    info.className = 'menu-row-info';
+    const strong = document.createElement('strong');
+    strong.textContent = r.name;
+    const small = document.createElement('small');
+    small.textContent = [r.category || 'No category',
+      r.sizes.filter(s => s.price != null)
+        .map(s => (s.label === SINGLE_SIZE ? peso(s.price) : `${s.label} ${peso(s.price)}`)).join(' · ')]
+      .join(' · ') + (r.badPrice ? ' · a price in the file was unreadable' : '');
+    info.append(strong, small);
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'btn-secondary kitchen-add';
+    add.textContent = 'Add';
+    add.onclick = () => openItemSheet(null, kitchenPrefill(r));
+    row.append(info, add);
+    out.appendChild(row);
+  });
+
+  if (!ready.length) {
+    const p = document.createElement('p');
+    p.className = 'kitchen-how';
+    p.textContent = 'Every priced dish in this file is already on the menu.';
+    out.appendChild(p);
+  }
+  if (noPrice.length) {
+    const p = document.createElement('p');
+    p.className = 'kitchen-how';
+    p.textContent = `No SRP in Kitchen yet, so not listed: ${noPrice.map(r => r.name).join(', ')}. ` +
+      'Set their prices in Kitchen and export again.';
+    out.appendChild(p);
+  }
+}
+
+// ── Sales ───────────────────────────────────────────────────────────
+// sales_report() (db/035) does the counting in SQL and returns the money only
+// to the owner; this draws what it gets. Dates are Manila days.
+
+const sales = { range: 'month', sort: 'qty', from: null, to: null, data: null, seq: 0 };
+
+// Today's date in Manila, whatever the phone's own time zone.
+const phToday = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+const addDays = (d, n) => {
+  const [y, m, day] = d.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, day + n)).toISOString().slice(0, 10);
+};
+const fmtDay = d => {
+  const [y, m, day] = d.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, day)).toLocaleDateString('en-PH',
+    { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+};
+
+function salesRange() {
+  const today = phToday();
+  const [y, m] = today.split('-').map(Number);
+  switch (sales.range) {
+    case 'today': return { from: today, to: today };
+    case 'week': {
+      const dow = new Date(`${today}T00:00:00Z`).getUTCDay();     // 0 = Sunday
+      return { from: addDays(today, -((dow + 6) % 7)), to: today }; // from Monday
+    }
+    case 'lastmonth': {
+      const first = new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 10);
+      const last = new Date(Date.UTC(y, m - 1, 0)).toISOString().slice(0, 10);
+      return { from: first, to: last };
+    }
+    case 'custom': return { from: $('salesFrom').value, to: $('salesTo').value };
+    default: return { from: `${today.slice(0, 8)}01`, to: today };
+  }
+}
+
+document.querySelectorAll('#salesRanges [data-range]').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#salesRanges [data-range]').forEach(x => x.classList.toggle('active', x === b));
+    sales.range = b.dataset.range;
+    $('salesCustom').classList.toggle('hidden', sales.range !== 'custom');
+    if (sales.range === 'custom') {
+      if (!$('salesFrom').value) $('salesFrom').value = `${phToday().slice(0, 8)}01`;
+      if (!$('salesTo').value) $('salesTo').value = phToday();
+      return;   // wait for "Show"
+    }
+    loadSales();
+  };
+});
+$('salesGo').onclick = () => loadSales();
+
+document.querySelectorAll('#salesSort [data-sort]').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#salesSort [data-sort]').forEach(x => x.classList.toggle('active', x === b));
+    sales.sort = b.dataset.sort;
+    renderSales();
+  };
+});
+
+async function loadSales() {
+  const { from, to } = salesRange();
+  if (!from || !to) { $('salesStatus').textContent = 'Choose both dates.'; return; }
+  if (to < from) { $('salesStatus').textContent = 'The end date is before the start date.'; return; }
+  const seq = ++sales.seq;   // a slow answer for an old range must not win
+  $('salesStatus').textContent = 'Loading…';
+  $('salesTitle').textContent = from === to ? fmtDay(from) : `${fmtDay(from)} – ${fmtDay(to)}`;
+  const { data, error } = await db.rpc('sales_report', { p_from: from, p_to: to });
+  if (seq !== sales.seq) return;
+  if (error) {
+    sales.data = null;
+    $('salesTotals').innerHTML = '';
+    $('salesList').innerHTML = '';
+    $('salesUnsold').innerHTML = '';
+    $('salesNote').textContent = '';
+    $('salesSort').classList.add('hidden');
+    // PGRST202: the function isn't in the database yet (db/035 not run).
+    $('salesStatus').textContent = error.code === 'PGRST202'
+      ? 'Sales needs a one-time database update before it can show anything. Ask the owner to run db/035_sales_report.sql.'
+      : error.code === '22023' ? error.message
+      : 'Could not load sales — check your connection and try again.';
+    if (!['PGRST202', '22023'].includes(error.code)) console.error(error);
+    return;
+  }
+  sales.data = data;
+  sales.from = from;
+  sales.to = to;
+  if (!data.owner && sales.sort === 'revenue') sales.sort = 'qty';
+  renderSales();
+}
+
+// "Bulalo ng Bataan (for 6)" → "for 6" when the dish is Bulalo ng Bataan.
+function sizeOf(itemName, dishName) {
+  if (itemName === dishName) return '';
+  const pre = `${dishName} (`;
+  if (dishName && itemName.startsWith(pre) && itemName.endsWith(')')) return itemName.slice(pre.length, -1);
+  return itemName;
+}
+
+function renderSales() {
+  const d = sales.data;
+  if (!d) return;
+  const owner = d.owner === true;
+  const t = d.totals || {};
+  const byId = new Map(state.menu.map(m => [m.id, m]));
+
+  $('salesTotals').innerHTML = (owner
+    ? `<span><b>${peso(t.gross)}</b> gross</span>
+       <span><b>${peso(t.discounts)}</b> discounts</span>
+       <span><b>${peso(t.net)}</b> net</span>` : '') +
+    `<span><b>${t.orders}</b> order${t.orders === 1 ? '' : 's'}${t.cancelled ? ` · ${t.cancelled} cancelled (not counted)` : ''}</span>`;
+
+  $('salesSort').classList.toggle('hidden', !owner);
+  document.querySelectorAll('#salesSort [data-sort]').forEach(x => x.classList.toggle('active', x.dataset.sort === sales.sort));
+
+  const items = (d.items || []).map(it => {
+    const m = it.menu_item_id ? byId.get(it.menu_item_id) : null;
+    // Deleted dish: the order line's name, minus any "(size)".
+    const name = m ? m.name : String(it.name || '').replace(/\s*\([^()]*\)$/, '');
+    const sizes = (d.lines || [])
+      .filter(l => (it.menu_item_id ? l.menu_item_id === it.menu_item_id
+        : !l.menu_item_id && String(l.item_name).replace(/\s*\([^()]*\)$/, '') === name))
+      .map(l => ({ label: sizeOf(l.item_name, m ? m.name : name), qty: l.qty }))
+      .filter(s => s.label);
+    return { ...it, name, removed: !m, sizes, revenue: it.revenue == null ? null : Number(it.revenue) };
+  });
+  items.sort(sales.sort === 'revenue'
+    ? (a, b) => b.revenue - a.revenue || b.qty - a.qty
+    : (a, b) => b.qty - a.qty || a.name.localeCompare(b.name));
+
+  $('salesStatus').textContent = items.length
+    ? `${items.length} dish${items.length === 1 ? '' : 'es'} ordered${owner ? '' : ' · peso figures are shown to the owner only'}`
+    : 'Nothing was ordered in these dates.';
+
+  const top = Math.max(1, ...items.map(i => (sales.sort === 'revenue' ? i.revenue : i.qty) || 0));
+  const list = $('salesList');
+  list.innerHTML = '';
+  items.forEach((it, i) => {
+    const row = document.createElement('div');
+    row.className = 'sales-row';
+    const share = ((sales.sort === 'revenue' ? it.revenue : it.qty) || 0) / top;
+    row.innerHTML = `
+      <span class="sales-rank">${i + 1}</span>
+      <div class="sales-info">
+        <div class="sales-top">
+          <strong>${esc(it.name)}${it.removed ? ' <small>(no longer on the menu)</small>' : ''}</strong>
+          ${owner && it.revenue != null ? `<span class="sales-rev">${peso(it.revenue)}</span>` : ''}
+        </div>
+        <small>${it.qty} sold · in ${it.orders} order${it.orders === 1 ? '' : 's'}${it.sizes.length
+          ? ' · ' + it.sizes.map(s => `${esc(s.label)} ×${s.qty}`).join(', ') : ''}</small>
+        <div class="sales-bar"><span style="width:${Math.max(2, Math.round(share * 100))}%"></span></div>
+      </div>`;
+    list.appendChild(row);
+  });
+
+  // Available dishes nobody ordered — the bottom of "least popular".
+  const sold = new Set(items.filter(i => i.menu_item_id).map(i => i.menu_item_id));
+  const unsold = state.menu.filter(m => m.is_available && !sold.has(m.id));
+  const un = $('salesUnsold');
+  un.innerHTML = '';
+  if (unsold.length && items.length) {
+    const h = document.createElement('div');
+    h.className = 'menu-cat-label';
+    h.textContent = `Not ordered in these dates (${unsold.length})`;
+    const p = document.createElement('p');
+    p.className = 'sales-unsold';
+    p.textContent = unsold.map(m => m.name).join(', ');
+    un.append(h, p);
+  }
+
+  $('salesNote').textContent = owner
+    ? 'Cancelled orders are not counted. A dish\'s revenue is before Senior/PWD discounts — those come off the whole order, so they are taken off in the totals above.'
+    : 'Cancelled orders are not counted.';
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
