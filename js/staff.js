@@ -2821,16 +2821,16 @@ function chime() {
 }
 
 // ── Add from Kitchen ────────────────────────────────────────────────
-// Reads the recipe file the Kitchen app exports (Recipes → ⬇️ Export) on this
-// phone and lists dishes that aren't on the menu yet. Deliberately a file and
-// not a live link: Kitchen's database key would have to sit in this repo,
-// whose GitHub mirror is public, and that database has no row-level security.
-// Only Recipe / Category / Size / SRP are read — the cost columns in the file
-// are never read, kept or sent. Nothing is saved until someone taps Add and
+// Lists Kitchen's dishes that aren't on the menu yet. Live, through the
+// kitchen-recipes Edge Function: Kitchen's database key sits only in that
+// function's secrets, never in this repo (its GitHub mirror is public, and
+// Kitchen's database has no row-level security). Fallback: the recipe file
+// Kitchen exports (Recipes → ⬇️ Export), read on this phone. Either way only
+// name / category / size / SRP come across — never costs. Nothing is saved until someone taps Add and
 // then Save in the item sheet, and an item already on the menu is never
 // changed (see the guard in the item form).
 
-const kitchen = { recipes: null, file: '' };
+const kitchen = { recipes: null, source: '', live: false, seq: 0 };
 const KITCHEN_MAX_BYTES = 2 * 1024 * 1024;
 const KITCHEN_HEADERS = {
   recipe: ['recipe', 'recipe name', 'recipes', 'dish', 'dish name'],
@@ -2858,11 +2858,73 @@ function cellMoney(v) {
   return n >= 0 && n <= 1e6 ? n : NaN;
 }
 
-$('fromKitchenBtn').onclick = () => $('kitchenPanel').classList.toggle('hidden');
+$('fromKitchenBtn').onclick = () => {
+  const panel = $('kitchenPanel');
+  panel.classList.toggle('hidden');
+  if (!panel.classList.contains('hidden')) loadKitchenLive();
+};
+$('kitchenRefresh').onclick = () => loadKitchenLive();
+
+function kitchenNote(text, cls = 'kitchen-how') {
+  const out = $('kitchenResult');
+  out.innerHTML = '';
+  const p = document.createElement('p');
+  p.className = cls;
+  p.textContent = text;
+  out.appendChild(p);
+}
+
+async function loadKitchenLive() {
+  const seq = ++kitchen.seq;
+  $('kitchenRefresh').disabled = true;
+  kitchenNote('Loading dishes from Kitchen…');
+  try {
+    const { data, error } = await db.functions.invoke('kitchen-recipes', { body: {} });
+    if (seq !== kitchen.seq) return;
+    if (error) {
+      const status = error.context && error.context.status;
+      kitchen.recipes = null;
+      kitchenNote(status === 404
+        ? 'The Kitchen link isn\'t set up yet — the owner adds it once in Supabase. Until then, use an exported file below.'
+        : status === 503
+          ? 'The Kitchen link is missing its settings in Supabase. Until then, use an exported file below.'
+          : status === 403
+            ? 'Sign out and in again, then tap Refresh.'
+            : 'Couldn\'t reach Kitchen just now. Tap Refresh, or use an exported file below.', 'kitchen-error');
+      if (status !== 403) $('kitchenFileBox').open = true;
+      return;
+    }
+    const list = data && Array.isArray(data.recipes) ? data.recipes : null;
+    if (!list) throw new Error('bad kitchen-recipes reply');
+    // The function cleans these already; clean again — the page trusts nothing.
+    kitchen.recipes = list.map(r => ({
+      name: cellText(r && r.name).slice(0, 80),
+      category: cellText(r && r.category).slice(0, 40),
+      sizes: (Array.isArray(r && r.sizes) ? r.sizes.slice(0, 12) : []).map(s => {
+        const price = cellMoney(s && s.price);
+        return { label: cellText(s && s.label).slice(0, 30) || SINGLE_SIZE, price: Number.isNaN(price) ? null : price };
+      }),
+      badPrice: false,
+    })).filter(r => r.name);
+    kitchen.source = 'Kitchen';
+    kitchen.live = true;
+    renderKitchenList();
+  } catch (err) {
+    console.error(err);
+    if (seq !== kitchen.seq) return;
+    kitchen.recipes = null;
+    kitchenNote('Couldn\'t reach Kitchen just now. Tap Refresh, or use an exported file below.', 'kitchen-error');
+    $('kitchenFileBox').open = true;
+  } finally {
+    if (seq === kitchen.seq) $('kitchenRefresh').disabled = false;
+  }
+}
 
 $('kitchenFile').onchange = async () => {
   const f = $('kitchenFile').files[0];
   if (!f) return;
+  kitchen.seq++; // a file chosen now wins over a live load still running
+  $('kitchenRefresh').disabled = false;
   const out = $('kitchenResult');
   if (f.size > KITCHEN_MAX_BYTES) {
     kitchen.recipes = null;
@@ -2874,7 +2936,8 @@ $('kitchenFile').onchange = async () => {
     await loadXlsx();
     const wb = XLSX.read(await f.arrayBuffer(), { type: 'array', cellFormula: false, cellHTML: false });
     kitchen.recipes = readKitchenRecipes(wb);
-    kitchen.file = f.name;
+    kitchen.source = f.name;
+    kitchen.live = false;
     if (!kitchen.recipes) {
       out.innerHTML = '<p class="kitchen-error">No "Recipe" column found. Use the file from Kitchen → Recipes → ⬇️ Export.</p>';
       return;
@@ -2963,7 +3026,7 @@ function renderKitchenList() {
 
   const head = document.createElement('p');
   head.className = 'kitchen-how';
-  head.textContent = `From ${kitchen.file}: ${ready.length} not on the menu yet · ${already} already on the menu` +
+  head.textContent = `From ${kitchen.source}: ${ready.length} not on the menu yet · ${already} already on the menu` +
     (noPrice.length ? ` · ${noPrice.length} with no SRP` : '');
   out.appendChild(head);
 
@@ -2992,14 +3055,16 @@ function renderKitchenList() {
   if (!ready.length) {
     const p = document.createElement('p');
     p.className = 'kitchen-how';
-    p.textContent = 'Every priced dish in this file is already on the menu.';
+    p.textContent = kitchen.live
+      ? 'Every priced dish in Kitchen is already on the menu.'
+      : 'Every priced dish in this file is already on the menu.';
     out.appendChild(p);
   }
   if (noPrice.length) {
     const p = document.createElement('p');
     p.className = 'kitchen-how';
     p.textContent = `No SRP in Kitchen yet, so not listed: ${noPrice.map(r => r.name).join(', ')}. ` +
-      'Set their prices in Kitchen and export again.';
+      (kitchen.live ? 'Set their prices in Kitchen, then tap Refresh.' : 'Set their prices in Kitchen and export again.');
     out.appendChild(p);
   }
 }

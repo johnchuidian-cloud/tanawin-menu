@@ -225,16 +225,22 @@
     <main id="tab-menu" class="tab-panel hidden">
       <button class="btn-primary" id="addItemBtn">+ Add menu item</button>
       <button class="btn-secondary kitchen-btn" type="button" id="fromKitchenBtn">🍳 Add from Kitchen</button>
-      <!-- Reads a recipe file exported from the Kitchen app (Recipes → Export)
-           on this phone. Only names, categories, sizes and SRPs are read;
-           the costs in the file are never sent anywhere. -->
+      <!-- Lists Kitchen's dishes straight from the Kitchen app, through the
+           kitchen-recipes Edge Function (Kitchen's key stays in its secrets).
+           Only names, categories, sizes and SRPs come across — never costs.
+           An exported recipe file still works as a fallback. -->
       <div class="settings-card hidden" id="kitchenPanel">
-        <p class="kitchen-how">In the <strong>Kitchen</strong> app, open <strong>Recipes</strong> and tap
-          <strong>⬇️ Export</strong>. Then choose that file here. Dishes that aren't on the menu yet
+        <p class="kitchen-how">Dishes in the <strong>Kitchen</strong> app that aren't on the menu yet
           are listed below — tap <strong>Add</strong> to make one. It starts hidden from guests, so
           you can add a photo and description first.</p>
-        <input type="file" id="kitchenFile" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel">
+        <button class="btn-secondary kitchen-refresh" type="button" id="kitchenRefresh">↻ Refresh from Kitchen</button>
         <div id="kitchenResult"></div>
+        <details class="kitchen-file" id="kitchenFileBox">
+          <summary>Use an exported file instead</summary>
+          <p class="kitchen-how">In Kitchen, open <strong>Recipes</strong> and tap <strong>⬇️ Export</strong>,
+            then choose that file here.</p>
+          <input type="file" id="kitchenFile" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel">
+        </details>
       </div>
       <div id="menuList"></div>
     </main>
