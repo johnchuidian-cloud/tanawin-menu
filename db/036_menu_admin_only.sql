@@ -1,5 +1,9 @@
 -- 036: the menu becomes admin-only, except the Available checkbox.
 --
+-- APPLIED 2026-12-18 by the project owner in the SQL editor (the management
+-- token was 401). Checked from outside with the anon key: set_item_available()
+-- answers anon with 42501, i.e. it exists and the by-name revoke held.
+--
 -- WHY
 -- Since db/001 the write policies on menu_items — and since db/005 the ones
 -- on categories — have been `to authenticated` with `using (true)`. Any
