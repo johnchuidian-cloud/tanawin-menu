@@ -64,6 +64,14 @@ async function showApp(user) {
     if (adminOpt) adminOpt.hidden = !currentIsPrime;
     if (!currentIsPrime) $('newStaffRole').value = 'staff';
   }
+  // The Menu TAB stays visible to everyone: staff need the list to see what
+  // is on, and they keep the Available checkbox so a dish that runs out can
+  // be hidden mid-service without hunting for an admin. Everything that
+  // CHANGES the menu is admin-only, here and in db/036 — the policies are
+  // the gate, this is only the tidy-up.
+  $('addItemBtn').classList.toggle('hidden', !isAdmin);
+  $('fromKitchenBtn').classList.toggle('hidden', !isAdmin);
+  if (!isAdmin) $('kitchenPanel').classList.add('hidden');
   $('settingsTab').classList.toggle('hidden', !isAdmin);
   $('staffTab').classList.toggle('hidden', !isAdmin);
   $('olderToggle').classList.toggle('hidden', !isAdmin);   // back-editing is an admin job
@@ -1480,20 +1488,37 @@ function menuRow(m, catItems, idx) {
       <small>${peso(m.price)}${normalizeOptions(m).length ? ' · ' + esc(normalizeOptions(m).map(o => o.label).join(' / ')) : ''}${m.is_available ? '' : ' · hidden from guests'}</small>
     </div>
     <div class="menu-row-actions">
+      ${currentRole === 'admin' ? `
       <button class="icon-btn" title="Move up" ${idx === 0 ? 'disabled' : ''}>↑</button>
       <button class="icon-btn" title="Move down" ${idx === catItems.length - 1 ? 'disabled' : ''}>↓</button>
-      <button class="icon-btn edit-btn" title="Edit item">✎<span>Edit</span></button>
+      <button class="icon-btn edit-btn" title="Edit item">✎<span>Edit</span></button>` : ''}
       <input type="checkbox" class="avail-toggle" title="Available" ${m.is_available ? 'checked' : ''}>
     </div>`;
 
-  const [up, down, edit] = row.querySelectorAll('.icon-btn');
-  up.onclick = () => swapOrder(m, catItems[idx - 1]);
-  down.onclick = () => swapOrder(m, catItems[idx + 1]);
-  edit.onclick = () => openItemSheet(m);
+  // Reorder and Edit are admin-only (db/036). The checkbox below is not.
+  if (currentRole === 'admin') {
+    const [up, down, edit] = row.querySelectorAll('.icon-btn');
+    up.onclick = () => swapOrder(m, catItems[idx - 1]);
+    down.onclick = () => swapOrder(m, catItems[idx + 1]);
+    edit.onclick = () => openItemSheet(m);
+  }
   row.querySelector('.avail-toggle').onchange = async e => {
-    const { error } = await db.from('menu_items')
-      .update({ is_available: e.target.checked }).eq('id', m.id);
-    if (error) { toast('Update failed.'); e.target.checked = !e.target.checked; return; }
+    // Through the RPC, not a table update, and for ADMINS too. Since db/036
+    // only admins may UPDATE menu_items, and an update refused by RLS comes
+    // back as zero rows with NO error — the checkbox would have looked like
+    // it saved and silently not. set_item_available() writes that one column
+    // and nothing else, so a staff account cannot reach a price through it.
+    const { error } = await db.rpc('set_item_available', {
+      p_id: m.id, p_available: e.target.checked,
+    });
+    if (error) {
+      console.error('set_item_available failed', error);
+      toast(/not authorised/.test(error.message || '')
+        ? 'Your login is no longer active — sign out and back in.'
+        : 'Could not change that. Check your connection and try again.');
+      e.target.checked = !e.target.checked;
+      return;
+    }
     m.is_available = e.target.checked;
     renderMenuList();
   };
